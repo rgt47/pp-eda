@@ -85,10 +85,11 @@ Part 1 |
 
 How much can a single morphometric measurement reveal
 about an organism's body condition? The Palmer Penguins
-dataset provides an opportunity to test the claim that
-flipper length is a strong predictor of body mass in
-penguins. The exercise turns out to be one of the most
-instructive introductions to regression available.
+dataset provides an opportunity to test whether flipper
+length predicts body mass in penguins. The exercise turns
+out to be one of the most instructive introductions to
+regression available. The dataset's modest size makes it
+practical for live coding.
 
 The Palmer Penguins dataset, collected by Dr. Kristen
 Gorman at Palmer Station, Antarctica, contains
