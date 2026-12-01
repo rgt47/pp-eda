@@ -556,8 +556,10 @@ fit_200 <- prediction_ci[
   example_flippers == 200, "fit"
 ]
 width_200 <- diff(
-  prediction_ci[example_flippers == 200,
-                c("lwr", "upr")]
+  prediction_ci[
+    example_flippers == 200,
+    c("lwr", "upr")
+  ]
 )
 ```
 
