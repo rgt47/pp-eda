@@ -19,7 +19,7 @@ LABEL org.opencontainers.image.licenses="GPL-3.0-or-later" \
       zzcollab.r.version="4.5.2" \
       zzcollab.base.image="rocker/tidyverse:4.5.2" \
       zzcollab.base.digest="sha256:4813816ad695004b738ccfff8513ce43f017e6fe78fb273aafd0bee4d4e1070a" \
-      zzcollab.ppm.snapshot="2026-10-17" \
+      zzcollab.ppm.snapshot="2026-11-15" \
       zzcollab.install.mode="renv"
 
 ARG USERNAME=analyst
@@ -36,7 +36,7 @@ ENV LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 TZ=UTC \
     OMP_NUM_THREADS=1 \
     RENV_PATHS_LIBRARY=/opt/renv/library \
     RENV_PATHS_CACHE=/opt/renv/cache \
-    RENV_CONFIG_REPOS_OVERRIDE="https://packagemanager.posit.co/cran/__linux__/noble/2026-10-17" \
+    RENV_CONFIG_REPOS_OVERRIDE="https://packagemanager.posit.co/cran/__linux__/noble/2026-11-15" \
     ZZCOLLAB_CONTAINER=true \
     ZZCOLLAB_INSTALL_MODE=renv \
     ZZCOLLAB_AUTO_RESTORE=false \
@@ -45,7 +45,7 @@ ENV LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 TZ=UTC \
 # No additional system dependencies required
 
 # Configure R to use Posit Package Manager for pre-compiled binaries
-RUN echo 'options(repos = c(CRAN = "https://packagemanager.posit.co/cran/__linux__/noble/2026-10-17"))' \
+RUN echo 'options(repos = c(CRAN = "https://packagemanager.posit.co/cran/__linux__/noble/2026-11-15"))' \
         >> /usr/local/lib/R/etc/Rprofile.site && \
     echo 'options(HTTPUserAgent = sprintf("R/%s R (%s)", getRversion(), paste(getRversion(), R.version["platform"], R.version["arch"], R.version["os"])))' \
         >> /usr/local/lib/R/etc/Rprofile.site
@@ -66,15 +66,78 @@ RUN R -e "install.packages(c('languageserver'), Ncpus = max(1L, parallel::detect
 # and the engines. bookdown and curl are in verse but not tidyverse.
 #
 # The repository argument pins TeX Live, and is not optional in practice.
-# The script defaults to https://mirror.ctan.org, a redirector that resolves
-# to an arbitrary mirror per build: besides leaving the TeX package set
-# unpinned, some mirrors it returns serve certificates this image cannot
-# verify, so the default fails the build outright. A frozen tlnet-final
-# snapshot is reachable, deterministic, and pins TeX Live the way
+# The script defaults to https://mirror.ctan.org, a redirector resolving to
+# an arbitrary mirror per build. That leaves the TeX package set unpinned
+# and fails outright in two observed ways: a mirror whose certificate this
+# image cannot verify, and a mirror serving a TeX Live release mismatched
+# against the local install, which makes tlmgr refuse to install anything.
+# A frozen tlnet-final snapshot pins TeX Live the way
 # RENV_CONFIG_REPOS_OVERRIDE above pins CRAN.
-RUN /rocker_scripts/install_texlive.sh \
-        https://ftp.tu-chemnitz.de/pub/tug/historic/systems/texlive/2025/tlnet-final && \
-    R -e "install.packages(c('curl', 'bookdown'))"
+#
+# Pinning to one host trades mirror roulette for a single point of failure,
+# so try several. PINNED holds hosts serving the bit-identical snapshot,
+# confirmed by comparing tlpkg/texlive.tlpdb.sha512 (2fb7adc5...), so
+# substituting one for another changes nothing and needs no announcement.
+# FALLBACK is the same TeX Live release but a different day's snapshot: it
+# keeps a build working when the pinned hosts are down, but the package set
+# is not bit-identical, so taking it is reported loudly. A rolling mirror is
+# never an acceptable fallback, because unpinning silently is worse than
+# failing: better to stop and let someone refresh the snapshot deliberately.
+RUN <<'TEXLIVE'
+set -eu
+# Refresh the apt lists unconditionally. install_texlive.sh apt-installs
+# wget, perl and xzdec, but only runs apt-get update when it detects the
+# lists are empty, and that detection misses the state the pandoc and
+# quarto steps above leave behind (both end with rm -rf
+# /var/lib/apt/lists/*). Without this the script fails on rocker/r-ver with
+# "Package 'perl' has no installation candidate" and "Unable to locate
+# package xzdec". The script removes the lists again when it finishes.
+apt-get update
+# wget is also needed by the mirror probe below, before the script runs at
+# all. rocker/tidyverse and rocker/verse ship it; r-ver and rstudio do not,
+# and this step is reachable from any of them now that TeX is gated on the
+# pdf capability rather than on the base image.
+command -v wget >/dev/null 2>&1 || \
+  apt-get install -y --no-install-recommends wget ca-certificates
+
+PINNED='https://ftp.tu-chemnitz.de/pub/tug/historic/systems/texlive/2025/tlnet-final
+https://ftp.math.utah.edu/pub/tex/historic/systems/texlive/2025/tlnet-final'
+FALLBACK='https://texlive.info/tlnet-archive/2025/11/06/tlnet'
+
+repo=''
+for r in $PINNED; do
+  if wget -q --spider --timeout=20 --tries=2 "$r/install-tl-unx.tar.gz"; then
+    repo="$r"
+    break
+  fi
+  echo "notice: pinned TeX Live mirror unreachable, trying next: $r"
+done
+
+if [ -z "$repo" ]; then
+  for r in $FALLBACK; do
+    if wget -q --spider --timeout=20 --tries=2 "$r/install-tl-unx.tar.gz"; then
+      repo="$r"
+      echo "WARNING: every pinned TeX Live mirror is unreachable."
+      echo "WARNING: falling back to $r"
+      echo "WARNING: same TeX Live release, but NOT the bit-identical"
+      echo "WARNING: snapshot, so the TeX package set may differ slightly."
+      break
+    fi
+  done
+fi
+
+if [ -z "$repo" ]; then
+  echo "ERROR: no pinned TeX Live snapshot is reachable." >&2
+  echo "ERROR: refusing to fall back to a rolling CTAN mirror, which would" >&2
+  echo "ERROR: unpin the TeX package set and can serve a release mismatched" >&2
+  echo "ERROR: against install-tl. Refresh the snapshot URLs instead." >&2
+  exit 1
+fi
+
+echo "TeX Live repository: $repo"
+/rocker_scripts/install_texlive.sh "$repo"
+R -e "install.packages(c('curl', 'bookdown'))"
+TEXLIVE
 
 # Renviron.site (written above) only covers R sessions. Add the stable
 # arch-agnostic bin/linux symlink to PATH as well so a shell-side
@@ -94,9 +157,15 @@ ENV PATH="/usr/local/texlive/bin/linux:${PATH}"
 # lualatex by default, which the warm-up renders below also exercise. The
 # earlier warm-ups covered only pdflatex and xelatex, so the first real
 # 'quarto render --to pdf' was left to install them at run time.
+#
+# tcolorbox, pdfcol, fontawesome5, and luatexbase are Quarto's own PDF
+# template dependencies (callout boxes under lualatex), not exercised by
+# any of the three rmarkdown/bookdown warm-up documents below, which have
+# no callout equivalent. They are pre-installed here but not self-tested
+# by a render the way the rest of this list is.
 RUN <<'WARMUP'
 set -eu
-R -e "tinytex::tlmgr_install(c('amsfonts','booktabs','setspace','multirow','wrapfig','float','colortbl','pdflscape','tabu','varwidth','threeparttable','threeparttablex','environ','trimspaces','ulem','makecell','mathtools','fancyhdr','caption','enumitem','fp','pgf','pgfplots','siunitx','lineno','lualatex-math','unicode-math'))"
+R -e "tinytex::tlmgr_install(c('amsfonts','booktabs','setspace','multirow','wrapfig','float','colortbl','pdflscape','tabu','varwidth','threeparttable','threeparttablex','environ','trimspaces','ulem','makecell','mathtools','fancyhdr','caption','enumitem','fp','pgf','pgfplots','siunitx','lineno','lualatex-math','unicode-math','tcolorbox','pdfcol','fontawesome5','luatexbase'))"
 d=/tmp/texwarmup
 mkdir -p "$d"
 cat > "$d/01-report.Rmd" <<'RMD'
